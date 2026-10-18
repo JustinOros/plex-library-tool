@@ -4761,13 +4761,16 @@ def gather_recommendation_candidates(api_key, media_type, owned_ids, already_sug
     return candidates
 
 
-def gather_genre_candidates(api_key, media_type, genre_ids, owned_ids, already_suggested, target_count):
+def gather_genre_candidates(api_key, media_type, genre_ids, owned_ids, already_suggested, target_count, excluded_ids=None):
     with_genres = "|".join(str(g) for g in genre_ids)
+    params = {"with_genres": with_genres}
+    if excluded_ids:
+        params["without_genres"] = "|".join(str(g) for g in sorted(excluded_ids))
     candidates = {}
     page = 1
     max_pages = 5
     while len(candidates) < target_count * 3 and page <= max_pages:
-        results = tmdb_discover(api_key, media_type, {"with_genres": with_genres}, page=page)
+        results = tmdb_discover(api_key, media_type, params, page=page)
         if not results:
             break
         for r in results:
@@ -4805,11 +4808,26 @@ def run_suggestions(args, share=None):
             print(f"No valid genres recognized. Available genres: {valid}")
             return
 
+    excluded_ids = set()
+    exclude_arg = getattr(args, "exclude", None)
+    if exclude_arg:
+        exclude_names = [g.strip() for g in exclude_arg.split(",") if g.strip()]
+        resolved_excluded, unresolved_excluded = resolve_genre_ids(genre_map, exclude_names)
+        if unresolved_excluded:
+            print(f"Unrecognized genre(s) to exclude: {', '.join(unresolved_excluded)}")
+        if not resolved_excluded:
+            valid = ", ".join(sorted(genre_map.values()))
+            print(f"No valid genres to exclude recognized. Available genres: {valid}")
+            return
+        excluded_ids = set(resolved_excluded)
+
     print()
     label = "Movies" if media_type == "movie" else "TV Shows"
     if genre_ids:
         label += f" ({', '.join(genre_map[g] for g in genre_ids)})"
     print(f"Performing action: Suggestions ({label})")
+    if excluded_ids:
+        print(f"Excluding: {', '.join(genre_map[g] for g in sorted(excluded_ids))}")
     print()
     print(f"Scanning: {share}")
     print()
@@ -4828,9 +4846,17 @@ def run_suggestions(args, share=None):
     already_suggested = {int(k) for k in suggestions_cache.get(media_type, {}).keys()}
 
     if genre_ids:
-        candidates = gather_genre_candidates(api_key, media_type, genre_ids, owned_ids, already_suggested, count)
+        candidates = gather_genre_candidates(
+            api_key, media_type, genre_ids, owned_ids, already_suggested, count, excluded_ids
+        )
     else:
         candidates = gather_recommendation_candidates(api_key, media_type, owned_ids, already_suggested)
+
+    if excluded_ids:
+        candidates = {
+            rid: c for rid, c in candidates.items()
+            if not excluded_ids.intersection(c["data"].get("genre_ids") or [])
+        }
 
     if not candidates:
         print("No new suggestions found. Try again later, or clear your suggestions history with --clear-suggestions.")
@@ -5019,6 +5045,12 @@ def build_parser():
              "to suggest purely from that genre, ignoring your library as the basis (still excludes "
              "titles you already have). Previously suggested titles are remembered and won't repeat; "
              "clear that history with --clear-suggestions."
+    )
+    parser.add_argument(
+        "--exclude",
+        type=str, default=None, metavar="genre1,genre2",
+        help="With --suggestions, leave out any title that has one of these genres "
+             "(e.g. --suggestions --exclude animation)."
     )
     parser.add_argument(
         "--clear-suggestions",
@@ -5463,6 +5495,7 @@ def main():
             or args.rename or args.manual_rename or args.restore
             or args.backup or args.cleanup or args.episodes or args.type
             or args.suggestions is not None or args.clear_suggestions or args.export or args.output
+            or args.exclude
         )
         if other_args_used:
             print("--undo cannot be combined with any other argument.")
