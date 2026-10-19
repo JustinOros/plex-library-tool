@@ -4421,7 +4421,7 @@ def run_episode_check(args):
         return
 
     print()
-    print("Performing action: Episode Check")
+    print("Performing action: Missing Episodes")
     print()
     print(f"Scanning: {share}")
     print()
@@ -5422,7 +5422,7 @@ INTERACTIVE_MENU_ACTIONS = {
     "1": "Rename",
     "2": "Clean",
     "3": "Rename and Clean",
-    "4": "Episodes",
+    "4": "Missing Episodes",
     "5": "Suggestions",
 }
 
