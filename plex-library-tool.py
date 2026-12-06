@@ -1300,8 +1300,20 @@ TRAILING_BRACKET_TAG_PATTERN = re.compile(r'\[[^\[\]]*\]\s*$')
 BARE_YEAR_PATTERN = re.compile(r'(19|20)\d{2}$')
 
 
+LEADING_DOMAIN_TAG_PATTERN = re.compile(
+    r'^\s*(?:\[[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\]|'
+    r'[A-Za-z0-9-]+\.(?:com|org|net|info|io|tv|cc|to|me|co|ws|xyz))'
+    r'(?=[\s._-])\s*[._\s-]*'
+)
+
+
 def strip_leading_watermark(raw_name):
-    return LEADING_TAG_PATTERN.sub('', raw_name, count=1)
+    stripped = LEADING_TAG_PATTERN.sub('', raw_name, count=1)
+    if stripped == raw_name:
+        candidate = LEADING_DOMAIN_TAG_PATTERN.sub('', raw_name, count=1)
+        if candidate.strip():
+            return candidate
+    return stripped
 
 
 def strip_trailing_bracket_tags(name):
