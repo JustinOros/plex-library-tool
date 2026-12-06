@@ -3739,7 +3739,7 @@ def process_loose_movie_files(share, api_key, log, test_mode, test_limit, args, 
             print(error)
             shown += 1
             folders_skipped += 1
-            needs_attention.append(("No TMDb match", item.name))
+            needs_attention.append(no_match_attention(api_key, "movie", item.name, item.stem))
             continue
 
         folder_name = folder_target_name("movie", final_name, match_year, item.stem)
@@ -3819,7 +3819,7 @@ def process_loose_tv_files(share, api_key, log, test_mode, test_limit, args, nee
             print(error)
             shown += 1
             files_skipped += 1
-            needs_attention.append(("No TMDb match", item.name))
+            needs_attention.append(no_match_attention(api_key, "tv", item.name, item.stem))
             continue
 
         se = parse_season_episode(item.name)
@@ -4016,6 +4016,38 @@ def prefetch_lookups(api_key, media_type, folders):
     return lookup_cache
 
 
+def other_type_exact_match(api_key, media_type, raw_name):
+    other = "tv" if media_type == "movie" else "movie"
+    year = extract_year(raw_name)
+    query = build_query(raw_name, year)
+    if not query:
+        return False
+    results, err = tmdb_search(api_key, other, query)
+    if err or not results:
+        return False
+    match = best_match(other, results, year, query)
+    if not match:
+        return False
+    title_norm = clean_and_squeeze(result_title(other, match) or "").lower()
+    if title_norm != clean_and_squeeze(query).lower():
+        return False
+    match_year = result_year(other, match)
+    if year and match_year and abs(int(year) - int(match_year)) > NEAR_YEAR_MAX_DIFF:
+        return False
+    return True
+
+
+def no_match_attention(api_key, media_type, display_name, lookup_name=None):
+    try:
+        wrong_type = other_type_exact_match(api_key, media_type, lookup_name or display_name)
+    except Exception:
+        wrong_type = False
+    if not wrong_type:
+        return ("No TMDb match", display_name)
+    found, expected = ("Movie", "TV Show") if media_type == "tv" else ("TV Show", "Movie")
+    return ("Wrong library type", f"{display_name} (This appears to be a {found} not a {expected}.)")
+
+
 def print_needs_attention(needs_attention):
     if not needs_attention:
         return
@@ -4140,7 +4172,7 @@ def run_scan(args, log):
             print(error)
             examples_shown += 1
             folders_skipped += 1
-            needs_attention.append(("No TMDb match", raw_name))
+            needs_attention.append(no_match_attention(api_key, media_type, raw_name))
             continue
 
         folder_name = folder_target_name(media_type, final_name, match_year, raw_name)
