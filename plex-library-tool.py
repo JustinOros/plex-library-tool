@@ -1237,6 +1237,8 @@ def strip_language_code_clusters(words):
             continue
         filtered.append(words[i])
         i += 1
+    if not filtered:
+        return words
     return filtered
 
 
