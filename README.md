@@ -149,7 +149,7 @@ python plex-library-tool.py -r "/path/to/your/Movies" -t
 | `-r`, `--rename [PATH]` | Scan and rename a share. Pass a path to skip the share-selection prompt. |
 | `-c`, `--cleanup [PATH]` | Move junk files/folders (per `delete.yaml`) to a local trash folder. |
 | `-e`, `--episodes [PATH]` | Check TV shows against TMDb's episode list and report any missing (already-aired) episodes. Read-only, makes no changes. |
-| `-o`, `--output` | With `--episodes`, also write the missing episodes to `missing.json` next to the script (overwritten each run). Each entry has `name`, `year`, `tmdb_id`, `season`, `episode`, and a ready-made `label` like `Show Name S01E02`. |
+| `-o`, `--output [FILE]` | With `--episodes`, also write the missing episodes to a JSON file (default `missing.json` next to the script, overwritten each run). Pass a name to choose another file, for example `-e -o blah.json`; a bare name is saved next to the script, or give a full path to save elsewhere. Each entry has `name`, `year`, `tmdb_id`, `season`, `episode`, and a ready-made `label` like `Show Name S01E02`. |
 | `-s`, `--suggestions [N\|genre1,genre2]` | Suggest N new movies or TV shows (default 5) based on what's already in your library, via TMDb recommendations. Pass a genre list instead of a number to suggest purely from that genre. Read-only, makes no changes. |
 | `--exclude genre1,genre2` | With `--suggestions`, leave out any title that has one of these genres (e.g. `-s --exclude animation`). |
 | `--clear-suggestions` | Clear the suggestions history so previously suggested titles can come up again. |

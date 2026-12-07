@@ -4803,18 +4803,42 @@ def run_episode_check(args):
         print(f"Shows skipped due to lookup errors: {lookup_errors}")
 
     if getattr(args, "output", False):
-        write_missing_json(share, missing_entries)
+        write_missing_json(share, missing_entries, args.output)
 
 
-def write_missing_json(share, tv_entries):
+def resolve_missing_output_path(value):
+    if value is True or value is None or value == "":
+        return MISSING_FILE
+    path = Path(str(value)).expanduser()
+    if path.is_dir():
+        return path
+    if not path.suffix:
+        path = path.with_name(path.name + ".json")
+    if not path.is_absolute() and path.parent == Path("."):
+        return SCRIPT_DIR / path.name
+    return path
+
+
+def write_missing_json(share, tv_entries, target=None):
+    out_path = resolve_missing_output_path(target)
+    if out_path.is_dir():
+        print()
+        print(f"Could not write missing episodes: {out_path} is a folder. Give a file name instead.")
+        return
     payload = {
         "generated": datetime.datetime.now().isoformat(timespec="seconds"),
         "source": str(share),
         "tv_shows": tv_entries,
     }
-    MISSING_FILE.write_text(json.dumps(payload, indent=2, ensure_ascii=False))
+    try:
+        make_dir(out_path.parent, parents=True)
+        out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    except OSError as e:
+        print()
+        print(f"Could not write missing episodes to {out_path}: {e}")
+        return
     print()
-    print(f"Wrote {len(tv_entries)} missing episode(s) to: {MISSING_FILE}")
+    print(f"Wrote {len(tv_entries)} missing episode(s) to: {out_path}")
 
 
 def run_backup(args):
@@ -5352,9 +5376,11 @@ def build_parser():
     )
     parser.add_argument(
         "-o", "--output",
-        action="store_true",
-        help="With --episodes, also write the missing episodes to missing.json next to the script "
-             "(overwritten each run) for use by other tools."
+        nargs="?", const=True, default=False, metavar="FILE",
+        help="With --episodes, also write the missing episodes to a JSON file for use by other tools. "
+             "Defaults to missing.json next to the script (overwritten each run). Pass a file name to "
+             "choose another one, for example -o blah.json. A bare name is saved next to the script; "
+             "use a full path to save elsewhere."
     )
     parser.add_argument(
         "-T", "--type",
@@ -5412,7 +5438,8 @@ PATH_TAKING_FLAGS = {"r", "c", "e"}
 
 def expand_bundled_flags(argv):
     expanded = []
-    for token in argv:
+    for position, token in enumerate(argv):
+        next_token = argv[position + 1] if position + 1 < len(argv) else ""
         if (
             len(token) > 2
             and token[0] == "-"
@@ -5421,6 +5448,8 @@ def expand_bundled_flags(argv):
         ):
             letters = token[1:]
             path_flag = next((c for c in letters if c in PATH_TAKING_FLAGS), None)
+            if "o" in letters and next_token.lower().endswith(".json"):
+                path_flag = "o"
             if path_flag:
                 letters = letters.replace(path_flag, "") + path_flag
             expanded.extend(f"-{c}" for c in letters)
