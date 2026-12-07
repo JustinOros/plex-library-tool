@@ -237,6 +237,9 @@ Python isn't on your PATH. Reinstall using the winget command above, or rerun th
 **`No SMB shares found.`**
 The script couldn't auto-detect a network share. Pass the path directly instead: `python plex-library-tool.py -r "Z:\Movies"` (Windows) or `python plex-library-tool.py -r "/Volumes/Movies"` (Mac).
 
+**`Stopped: no space left on device (Errno 28).`**
+The share refused a new file or folder. The message shows the exact path and the free space the volume reports. Common causes are a full volume, a share "Minimum free space" setting (for example on Unraid) that sits close to the free space, or a full disk behind a pool that still shows free space. The run stops right away instead of trying the remaining folders, prints a summary of what was already renamed or skipped, and skips cleanup if you ran rename and clean together. After you fix the space, run it again: finished items are detected and skipped, so it picks up where it left off. Before each run the tool also warns if the share has under 5 percent or under 100 GB free.
+
 **`No match found (Ignoring): <name>`**
 TMDb couldn't confidently match that folder to a title. This is intentionally conservative: the script would rather skip a folder than rename it wrong. You can rename it manually with `-m "current name" "new name"`, or clean up the raw folder name a bit and try again.
 

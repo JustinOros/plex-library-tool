@@ -6,6 +6,7 @@ import csv
 import ctypes
 import datetime
 import difflib
+import errno
 import fnmatch
 import hashlib
 import json
@@ -1078,6 +1079,164 @@ def same_existing_path(dest, src):
         return False
 
 
+class OutOfSpaceError(Exception):
+    def __init__(self, path, operation):
+        super().__init__(f"No space left on device while trying to {operation}: {path}")
+        self.path = str(path)
+        self.operation = operation
+
+
+OUT_OF_SPACE_STATE = {"hit": False}
+RUN_PROGRESS = {}
+
+LOW_SPACE_PERCENT = 5.0
+LOW_SPACE_BYTES = 100 * 1024 ** 3
+
+
+def is_out_of_space(e):
+    return isinstance(e, OSError) and e.errno == errno.ENOSPC
+
+
+def raise_if_out_of_space(e, path, operation):
+    if is_out_of_space(e):
+        raise OutOfSpaceError(path, operation) from e
+
+
+def make_dir(path, parents=False):
+    try:
+        Path(path).mkdir(parents=parents, exist_ok=True)
+    except OSError as e:
+        raise_if_out_of_space(e, path, "create folder")
+        raise
+
+
+def discard_partial(path):
+    try:
+        p = Path(path)
+        if p.is_symlink() or p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            shutil.rmtree(str(p))
+    except OSError:
+        pass
+
+
+def format_size(num_bytes):
+    tb = 1024 ** 4
+    gb = 1024 ** 3
+    if num_bytes >= tb:
+        return f"{num_bytes / tb:.2f} TB"
+    if num_bytes >= gb:
+        return f"{num_bytes / gb:.1f} GB"
+    return f"{num_bytes / gb:.2f} GB"
+
+
+def nearest_existing_path(path):
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def describe_free_space(path):
+    try:
+        usage = shutil.disk_usage(str(nearest_existing_path(path)))
+    except OSError:
+        return None
+    percent = (usage.free / usage.total * 100) if usage.total else 0.0
+    return f"{format_size(usage.free)} free of {format_size(usage.total)} ({percent:.1f} percent)"
+
+
+def warn_if_low_space(path, label):
+    try:
+        usage = shutil.disk_usage(str(nearest_existing_path(path)))
+    except OSError:
+        return
+    if not usage.total:
+        return
+    percent = usage.free / usage.total * 100
+    if usage.free >= LOW_SPACE_BYTES and percent >= LOW_SPACE_PERCENT:
+        return
+    print(
+        f"Warning: low free space on {label}: {format_size(usage.free)} free of "
+        f"{format_size(usage.total)} ({percent:.1f} percent)."
+    )
+    print(
+        "  Writes may fail partway. A share with a Minimum free space setting (such as on Unraid) "
+        "can also refuse new files and folders while the free space shown here looks healthy."
+    )
+    print()
+
+
+def print_out_of_space_message(err):
+    print()
+    print("Stopped: no space left on device (Errno 28).")
+    print(f"  Operation: {err.operation}")
+    print(f"  Path: {err.path}")
+    free = describe_free_space(err.path)
+    if free:
+        print(f"  Free space reported for this volume: {free}")
+    print()
+    print("Likely causes:")
+    print("  1) The volume is full.")
+    print(
+        "  2) The share has a Minimum free space (floor) setting close to the free space. "
+        "On Unraid, a share refuses new files and folders once free space drops below that value, "
+        "even though the Mac still reports free space."
+    )
+    print("  3) The target disk is full while the pool or array still shows free space.")
+    print()
+    print("Check the share's Minimum free space setting and the free space on the individual disk, then run the tool again.")
+    print()
+
+
+def save_log_quietly(log):
+    try:
+        return log.save()
+    except OSError:
+        return None
+
+
+def print_scan_stop_summary(log):
+    p = RUN_PROGRESS
+    print("=== Summary (stopped early) ===")
+    print(f"Renames or moves completed this run: {len(log.entries)}")
+    loose_index = p.get("loose_index", 0)
+    loose_total = p.get("loose_total", 0)
+    index = p.get("index", 0)
+    total = p.get("total_folders", 0)
+    if loose_index:
+        print(f"Stopped on loose file {loose_index} of {loose_total}")
+        print(f"Loose files skipped (not finished): {loose_total - loose_index + 1}")
+    elif index:
+        print(f"Stopped in folder {index} of {total}: {p.get('current', '')}")
+        print(f"Folders skipped (not started): {total - index}")
+        if loose_total:
+            print(f"Loose files skipped (not started): {loose_total}")
+    log_path = save_log_quietly(log)
+    if log_path:
+        print(f"Log saved: {log_path} (undo with -u)")
+    print()
+    print("Nothing was deleted. Items already renamed or moved are detected and skipped on the next run,")
+    print("so running again after the space is fixed picks up where this run stopped.")
+
+
+def print_cleanup_stop_summary(log, err):
+    print("=== Summary (stopped early) ===")
+    print(f"Moves completed this run: {len(log.entries)}")
+    try:
+        in_trash = Path(err.path).resolve().is_relative_to(CLEANUP_TRASH_DIR.resolve())
+    except (OSError, ValueError, AttributeError):
+        in_trash = str(err.path).startswith(str(CLEANUP_TRASH_DIR))
+    if in_trash:
+        print(f"Cleanup moves items into the local trash folder ({CLEANUP_TRASH_DIR}), so the disk holding the tool's folder may be full.")
+    log_path = save_log_quietly(log)
+    if log_path:
+        print(f"Log saved: {log_path} (undo with -u)")
+    print()
+    print("Remaining items were not touched. Run cleanup again after the space is fixed.")
+
+
 def safe_rename(src, dest):
     try:
         src.rename(dest)
@@ -1085,6 +1244,7 @@ def safe_rename(src, dest):
     except FileExistsError:
         return False, "target already exists"
     except OSError as e:
+        raise_if_out_of_space(e, dest, "rename")
         return False, str(e)
 
 
@@ -1145,10 +1305,15 @@ def rmtree_retrying(path, attempts=5, delay=1.0):
 
 
 def safe_move(src, dest):
+    dest_existed = os.path.lexists(str(dest))
     try:
         shutil.move(str(src), str(dest))
         return True, None
     except OSError as e:
+        if is_out_of_space(e):
+            if not dest_existed:
+                discard_partial(dest)
+            raise OutOfSpaceError(dest, "move") from e
         src_path = Path(src)
         dest_path = Path(dest)
         if src_path.is_dir():
@@ -1163,6 +1328,10 @@ def safe_move(src, dest):
                     shutil.move(str(src_path), str(dest_path))
                 return True, None
             except OSError as e2:
+                if is_out_of_space(e2):
+                    if not dest_existed:
+                        discard_partial(dest)
+                    raise OutOfSpaceError(dest, "move") from e2
                 return False, str(e2)
         return False, str(e)
 
@@ -2052,19 +2221,19 @@ def subtitle_content_hash(path):
 
 def duplicate_trash_path(item):
     dest_dir = CLEANUP_TRASH_DIR / "duplicate-subtitles"
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    make_dir(dest_dir, parents=True)
     return unique_destination(dest_dir / item.name)
 
 
 def duplicate_folder_staging_path(share, item):
     dest_dir = Path(share) / DUPLICATES_FOLDER_NAME
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    make_dir(dest_dir, parents=True)
     return unique_destination(dest_dir / item.name)
 
 
 def duplicate_file_staging_path(share, context_name, item):
     dest_dir = Path(share) / DUPLICATES_FOLDER_NAME / context_name
-    dest_dir.mkdir(parents=True, exist_ok=True)
+    make_dir(dest_dir, parents=True)
     return unique_destination(dest_dir / item.name)
 
 
@@ -2206,6 +2375,7 @@ def migrate_legacy_duplicates_folder(share):
                 "(dot-prefixed so Plex's scanner skips it, avoiding lock conflicts)"
             )
         except OSError as e:
+            raise_if_out_of_space(e, current, "rename")
             vprint(f"  Could not migrate legacy {LEGACY_DUPLICATES_FOLDER_NAME}/ folder: {e}")
         return
 
@@ -2217,6 +2387,7 @@ def migrate_legacy_duplicates_folder(share):
         try:
             entry.rename(dest)
         except OSError as e:
+            raise_if_out_of_space(e, dest, "rename")
             vprint(f"  Could not migrate {entry}: {e}")
 
     try:
@@ -2256,7 +2427,7 @@ def rename_consolidated_subtitles(subtitles, new_video_path, log):
             if is_already_disambiguated(item, dest):
                 continue
             dest = unique_destination(dest)
-        dest.parent.mkdir(exist_ok=True)
+        make_dir(dest.parent)
         source_dir = item.parent
         ok, err = safe_rename(item, dest)
         if not ok:
@@ -2487,7 +2658,7 @@ def rename_season_folder_files(share, folder, final_name, log, api_key=None, tmd
                 continue
 
             if target_dir != sub:
-                target_dir.mkdir(exist_ok=True)
+                make_dir(target_dir)
             ok, err = safe_rename(item, dest)
             if not ok:
                 print(f"Skipping ({err}): {item.name}")
@@ -2740,7 +2911,7 @@ def merge_duplicate_show_folder(share, source_folder, target_folder, raw_name, f
                     skipped += 1
                 continue
 
-            item_target_dir.mkdir(exist_ok=True)
+            make_dir(item_target_dir)
             ok, err = safe_rename(item, dest)
             if not ok:
                 print(f"Skipping ({err}): {item.name}")
@@ -2794,7 +2965,7 @@ def merge_duplicate_show_folder(share, source_folder, target_folder, raw_name, f
                 skipped += 1
             continue
 
-        item_target_dir.mkdir(exist_ok=True)
+        make_dir(item_target_dir)
         ok, err = safe_rename(item, dest)
         if not ok:
             print(f"Skipping ({err}): {item.name}")
@@ -3007,7 +3178,7 @@ def rename_video_files(share, folder, media_type, final_name, log, api_key, tmdb
                 skipped += 1
             continue
 
-        season_dir.mkdir(exist_ok=True)
+        make_dir(season_dir)
         ok, err = safe_rename(item, dest)
         if not ok:
             print(f"Skipping ({err}): {item.name}")
@@ -3073,7 +3244,7 @@ def handle_movie_bundle_folder(share, folder, api_key, log, test_mode, args, nee
             files_skipped += 1
             continue
 
-        target_folder.mkdir(parents=True, exist_ok=True)
+        make_dir(target_folder, parents=True)
 
         if dest_video.exists() and not same_existing_path(dest_video, video):
             staged_dest = duplicate_file_staging_path(share, target_folder_name, video)
@@ -3526,6 +3697,16 @@ def remove_empty_folders(share, confirm_all, dry_run=False):
 
 
 def run_cleanup(args, log):
+    OUT_OF_SPACE_STATE["hit"] = False
+    try:
+        _run_cleanup(args, log)
+    except OutOfSpaceError as err:
+        OUT_OF_SPACE_STATE["hit"] = True
+        print_out_of_space_message(err)
+        print_cleanup_stop_summary(log, err)
+
+
+def _run_cleanup(args, log):
     path_arg = args.cleanup if isinstance(args.cleanup, str) else None
     share = resolve_share(path_arg)
     log.set_label(f"{Path(share).name}-cleanup")
@@ -3582,6 +3763,7 @@ def run_cleanup(args, log):
 
     print()
     print(f"Scanning: {share}")
+    warn_if_low_space(SCRIPT_DIR, "the local trash location")
     print()
 
     targets = find_cleanup_targets(
@@ -3653,7 +3835,7 @@ def run_cleanup(args, log):
                 skipped_files += 1
             continue
 
-        dest.parent.mkdir(parents=True, exist_ok=True)
+        make_dir(dest.parent, parents=True)
         vprint(f"Moving {item} -> {dest}")
         ok, err = safe_move(item, dest)
         if not ok:
@@ -3738,6 +3920,8 @@ def process_loose_movie_files(share, api_key, log, test_mode, test_limit, args, 
         if test_mode and test_limit > 0 and shown >= test_limit:
             break
 
+        RUN_PROGRESS.update(loose_index=index, loose_total=total)
+
         if not is_file_stable(item):
             print(f"[{index}/{total}] {item.name}")
             print(f"Skipping (still being copied): {item.name}")
@@ -3780,7 +3964,7 @@ def process_loose_movie_files(share, api_key, log, test_mode, test_limit, args, 
             needs_attention.append(("Target already exists", item.name))
             continue
 
-        target_folder.mkdir(exist_ok=True)
+        make_dir(target_folder)
         ok, err = safe_rename(item, dest)
         if not ok:
             print(f"Skipping ({err}): {item.name}")
@@ -3817,6 +4001,8 @@ def process_loose_tv_files(share, api_key, log, test_mode, test_limit, args, nee
     for index, item in enumerate(files, start=1):
         if test_mode and test_limit > 0 and shown >= test_limit:
             break
+
+        RUN_PROGRESS.update(loose_index=index, loose_total=total)
 
         if not is_file_stable(item):
             print(f"[{index}/{total}] {item.name}")
@@ -3876,7 +4062,7 @@ def process_loose_tv_files(share, api_key, log, test_mode, test_limit, args, nee
                 needs_attention.append(("Error", f"{item.name} (could not move to {DUPLICATES_FOLDER_NAME}/)"))
             continue
 
-        (target_folder / target_season_folder_name).mkdir(parents=True, exist_ok=True)
+        make_dir((target_folder / target_season_folder_name), parents=True)
         ok, err = safe_rename(item, dest)
         if not ok:
             print(f"Skipping ({err}): {item.name}")
@@ -4077,6 +4263,17 @@ def print_needs_attention(needs_attention):
 
 
 def run_scan(args, log):
+    OUT_OF_SPACE_STATE["hit"] = False
+    RUN_PROGRESS.clear()
+    try:
+        _run_scan(args, log)
+    except OutOfSpaceError as err:
+        OUT_OF_SPACE_STATE["hit"] = True
+        print_out_of_space_message(err)
+        print_scan_stop_summary(log)
+
+
+def _run_scan(args, log):
     path_arg = args.rename if isinstance(args.rename, str) else None
     share = resolve_share(path_arg)
     log.set_label(Path(share).name)
@@ -4096,6 +4293,7 @@ def run_scan(args, log):
     print(f"Performing action: Rename{' (Test Mode)' if args.test is not None else ''}")
     print()
     print(f"Scanning: {share}")
+    warn_if_low_space(share, "the destination share")
     print()
 
     api_key = get_api_key()
@@ -4147,6 +4345,7 @@ def run_scan(args, log):
     needs_attention = []
 
     total_folders = len(subfolders)
+    RUN_PROGRESS.update(total_folders=total_folders, loose_total=len(loose_files), index=0, loose_index=0)
 
     prefetch_targets = subfolders[:test_limit] if (test_mode and test_limit > 0) else subfolders
     lookup_cache = prefetch_lookups(api_key, media_type, prefetch_targets)
@@ -4157,6 +4356,7 @@ def run_scan(args, log):
 
         raw_name = folder.name
         print(f"[{index}/{total_folders}] {raw_name}")
+        RUN_PROGRESS.update(index=index, current=raw_name)
         vprint(f"Processing folder: {folder}")
 
         if media_type == "movie" and len(list_video_files(folder)) >= 2:
@@ -4598,7 +4798,12 @@ def run_manual_rename(current_name, new_name, log):
         print(f"Target already exists: {new_name}")
         sys.exit(1)
 
-    src.rename(dst)
+    try:
+        src.rename(dst)
+    except OSError as e:
+        raise_if_out_of_space(e, dst, "rename")
+        print(f"Could not rename: {e}")
+        sys.exit(1)
     log.record(src, dst)
     print(f"Renamed: {current_name} -> {new_name}")
 
@@ -4688,7 +4893,7 @@ def run_restore(log_arg):
             skipped += 1
             continue
 
-        dst.parent.mkdir(parents=True, exist_ok=True)
+        make_dir(dst.parent, parents=True)
         ok, err = safe_move(src, dst)
         if not ok:
             print(f"Skipping (could not restore: {err}): {src}")
@@ -5401,6 +5606,9 @@ def run_service_pass(path_str, media_type):
 
     log = RenameLog()
     run_scan(args, log)
+    if OUT_OF_SPACE_STATE["hit"]:
+        print("Skipping cleanup because the rename step stopped for lack of space.")
+        return
     print()
     run_cleanup(args, log)
 
@@ -5508,8 +5716,11 @@ def run_interactive_menu():
         original_yes = args.yes
         run_scan(args, log)
         args.yes = original_yes
-        print()
-        run_cleanup(args, log)
+        if OUT_OF_SPACE_STATE["hit"]:
+            print("Skipping cleanup because the rename step stopped for lack of space.")
+        else:
+            print()
+            run_cleanup(args, log)
     elif action == "4":
         args.episodes = share
         if infer_media_type(share) != "movie":
@@ -5594,8 +5805,11 @@ def main():
         original_yes = args.yes
         run_scan(args, log)
         args.yes = original_yes
-        print()
-        run_cleanup(args, log)
+        if OUT_OF_SPACE_STATE["hit"]:
+            print("Skipping cleanup because the rename step stopped for lack of space.")
+        else:
+            print()
+            run_cleanup(args, log)
         return
 
     if args.cleanup:
@@ -5612,7 +5826,13 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except OutOfSpaceError as err:
+        print_out_of_space_message(err)
+        sys.exit(1)
     except KeyboardInterrupt:
         print()
         print("Interrupted. Exiting.")
         sys.exit(130)
+    else:
+        if OUT_OF_SPACE_STATE["hit"]:
+            sys.exit(1)
