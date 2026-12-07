@@ -782,6 +782,57 @@ def tmdb_alternative_titles(api_key, media_type, tmdb_id):
     return [e.get("title") or e.get("name") for e in entries if e.get("title") or e.get("name")]
 
 
+def tmdb_release_years(api_key, movie_id):
+    v4 = is_v4_token(api_key)
+
+    params = {}
+    if not v4:
+        params["api_key"] = api_key
+
+    url = f"{TMDB_BASE}/movie/{movie_id}/release_dates"
+    if params:
+        url += f"?{urllib.parse.urlencode(params)}"
+
+    headers = {"Authorization": f"Bearer {api_key}"} if v4 else {}
+    req = urllib.request.Request(url, headers=headers)
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError):
+        return set()
+
+    years = set()
+    for country in data.get("results", []):
+        for entry in country.get("release_dates", []):
+            date = entry.get("release_date") or ""
+            if len(date) >= 4 and date[:4].isdigit():
+                years.add(date[:4])
+    return years
+
+
+RELEASE_YEAR_CANDIDATE_LIMIT = 8
+
+
+def release_year_match(api_key, results, query, year):
+    if not query or not year:
+        return None
+    query_norm = clean_and_squeeze(query).lower()
+    candidates = [
+        r for r in results
+        if clean_and_squeeze(result_title("movie", r) or "").lower() == query_norm
+    ][:RELEASE_YEAR_CANDIDATE_LIMIT]
+    if len(candidates) < 2:
+        return None
+    hits = []
+    for r in candidates:
+        if str(year) in tmdb_release_years(api_key, r.get("id")):
+            hits.append(r)
+    if len(hits) == 1:
+        return hits[0]
+    return None
+
+
 def tmdb_tv_details(api_key, tv_id):
     v4 = is_v4_token(api_key)
 
@@ -1751,6 +1802,15 @@ def lookup_folder(api_key, media_type, raw_name, hint_year=None):
 
     match = best_match(media_type, results, year, query)
 
+    if not match and media_type == "movie" and year:
+        release_match = release_year_match(api_key, results, query, year)
+        if release_match:
+            vprint(
+                f"  No listed year match, but only {result_title(media_type, release_match)!r} "
+                f"(id={release_match.get('id')}) has a {year} release date"
+            )
+            match = release_match
+
     if not match and "-" in raw_name:
         hyphen_query = build_query(raw_name, year, keep_hyphens=True)
         hyphen_query = hyphen_query.strip(" -")
@@ -1812,6 +1872,17 @@ def lookup_folder(api_key, media_type, raw_name, hint_year=None):
             vprint_result_titles(media_type, broad_results)
             candidate = best_match(media_type, broad_results, None, broadened_query)
             if candidate:
+                candidate_ratio = difflib.SequenceMatcher(
+                    None,
+                    clean_and_squeeze(broadened_query).lower(),
+                    clean_and_squeeze(result_title(media_type, candidate) or "").lower(),
+                ).ratio()
+                if candidate_ratio < FUZZY_TITLE_MATCH_THRESHOLD:
+                    vprint(
+                        f"  Rejecting weak match: {result_title(media_type, candidate)!r} "
+                        f"(ratio={candidate_ratio:.2f}, needs {FUZZY_TITLE_MATCH_THRESHOLD})"
+                    )
+                    continue
                 vprint(f"  Best match: {result_title(media_type, candidate)!r} (id={candidate.get('id')})")
                 match = candidate
                 results = broad_results
