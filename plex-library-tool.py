@@ -1142,6 +1142,8 @@ RUN_PROGRESS = {}
 
 LOW_SPACE_PERCENT = 5.0
 LOW_SPACE_BYTES = 100 * 1024 ** 3
+LOCAL_LOW_SPACE_PERCENT = 0.0
+LOCAL_LOW_SPACE_BYTES = 10 * 1024 ** 3
 
 
 def is_out_of_space(e):
@@ -1198,7 +1200,7 @@ def describe_free_space(path):
     return f"{format_size(usage.free)} free of {format_size(usage.total)} ({percent:.1f} percent)"
 
 
-def warn_if_low_space(path, label):
+def warn_if_low_space(path, label, min_bytes=LOW_SPACE_BYTES, min_percent=LOW_SPACE_PERCENT):
     try:
         usage = shutil.disk_usage(str(nearest_existing_path(path)))
     except OSError:
@@ -1206,7 +1208,7 @@ def warn_if_low_space(path, label):
     if not usage.total:
         return
     percent = usage.free / usage.total * 100
-    if usage.free >= LOW_SPACE_BYTES and percent >= LOW_SPACE_PERCENT:
+    if usage.free >= min_bytes and percent >= min_percent:
         return
     print(
         f"Warning: low free space on {label}: {format_size(usage.free)} free of "
@@ -3834,7 +3836,9 @@ def _run_cleanup(args, log):
 
     print()
     print(f"Scanning: {share}")
-    warn_if_low_space(SCRIPT_DIR, "the local trash location")
+    warn_if_low_space(
+        SCRIPT_DIR, "the local trash location", LOCAL_LOW_SPACE_BYTES, LOCAL_LOW_SPACE_PERCENT
+    )
     print()
 
     targets = find_cleanup_targets(
